@@ -114,6 +114,22 @@ body[data-page="dca"] .dca-overview { padding: clamp(1rem, 2vw, 1.5rem); border:
 .dca-dialog-close { width: 38px; height: 38px; padding: 0; border-radius: 50%; font-size: 1.35rem; }
 .dca-callout { padding: .75rem .85rem; border-radius: 10px; background: color-mix(in srgb, var(--p2) 8%, var(--surface, white)); color: var(--text); }
 .dca-callout:empty { display: none; }
+.dca-closure-alert { margin: 0 0 1rem; padding: .8rem 1rem; border-radius: 10px; border-left: 4px solid var(--bad); background: color-mix(in srgb, var(--bad) 10%, var(--surface, white)); color: var(--text); }
+.dca-closure-alert[hidden] { display: none; }
+/* Mensagens vazias não ocupam espaço (ex.: buraco por baixo de "Cotações ETFs"). */
+.dca-page .form-feedback:empty { display: none; }
+/* "Guardar" do saldo herdava o tamanho do valor: volta a parecer um botão. */
+.dca-page .dca-balance-editor button { font-size: .9rem; font-weight: 600; padding: .55rem .95rem; line-height: 1.2; }
+/* Tabelas: ações discretas em vez de um botão azul por linha. */
+.dca-page .table-dca .btn-save { background: transparent; color: var(--primary); border-color: color-mix(in srgb, var(--primary) 40%, transparent); }
+.dca-page .table-dca .btn-save:hover, .dca-page .table-dca .btn-save:focus-visible { background: var(--primary); color: #fff; box-shadow: none; transform: none; }
+.dca-page .table-dca .btn-correct-interest { background: transparent; border: 0; padding: 0; color: inherit; font-weight: 600; box-shadow: none; transform: none; }
+.dca-page .table-dca .btn-correct-interest:hover { background: transparent; color: var(--primary); filter: none; box-shadow: none; transform: none; }
+.dca-page .table-dca .btn-void-reinforcement { background: transparent; color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+.dca-page .table-dca .btn-void-reinforcement:hover { background: color-mix(in srgb, var(--bad) 14%, transparent); filter: none; box-shadow: none; transform: none; }
+.dca-closure-alert p { margin: 0; line-height: 1.45; }
+.dca-closure-alert p + p { margin-top: .6rem; }
+.dca-closure-alert small { display: block; margin-top: .3rem; color: var(--text-dim); }
 .dca-preview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; margin-top: 1rem; }
 .dca-preview > div { display: grid; gap: .15rem; padding: .7rem; border: 1px solid var(--border); border-radius: 10px; }
 .dca-preview span, .dca-preview small { color: var(--text-dim); font-size: .78rem; }

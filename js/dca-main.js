@@ -429,7 +429,7 @@ function renderReinforcementsHistory() {
       <td class="num">${money(item.vwceAmount)}<small>${units(item.vwceQuantity)} un. @ ${money(item.vwcePrice)}</small></td>
       <td class="num">${money(item.agghAmount)}<small>${units(item.agghQuantity)} un. @ ${money(item.agghPrice)}</small></td>
       <td>${item.fundingSource === 'trade_republic_balance' ? 'Saldo TR' : 'Capital externo'}</td>
-      <td><small>${escapeHTML(item.quoteSource || 'manual')}<br>${escapeHTML(formatDateTime(item.quoteTimestamp))}</small></td>
+      <td><small>${escapeHTML(({ alpha_vantage: 'Alpha Vantage', manual: 'Preço manual' })[item.quoteSource || 'manual'] || item.quoteSource)}<br>${escapeHTML(formatDateTime(item.quoteTimestamp))}</small></td>
       <td>${escapeHTML(item.notes || '—')}</td><td>${active ? 'Ativo' : 'Anulado'}</td>
       <td>${active && state.accessMode === 'write' ? '<button type="button" class="btn-void-reinforcement">Anular</button>' : ''}</td>
     </tr>`;
@@ -562,6 +562,49 @@ function updateRebalancingPreview(rebalancingData = null) {
   }
 }
 
+const CLOSURE_FAILURE_REASONS = {
+  quote_unavailable: 'não foi possível obter as cotações de fecho (Alpha Vantage)',
+  insufficient_balance: 'o saldo não chegava para a compra mensal',
+  invalid_automation_configuration: 'a configuração do plano automático é inválida'
+};
+
+function monthLabel(id) {
+  const [y, m] = String(id || '').split('-').map(Number);
+  if (!y || !m) return id || '—';
+  return new Date(y, m - 1, 1).toLocaleDateString('pt-PT', { month: 'long', year: 'numeric' });
+}
+
+function renderClosureAlert() {
+  const root = document.getElementById('dca-closure-alert');
+  if (!root) return;
+  // Um fecho falhado deixa de interessar quando um mês posterior já fechou com sucesso.
+  const latestComplete = [...state.closures].reverse().find(item => item.status === 'complete');
+  const latestCompleteMonth = latestComplete?.month || latestComplete?.id || '';
+  const failed = state.closures.filter(item => item.status === 'failed'
+    && String(item.month || item.id) > latestCompleteMonth);
+  if (!failed.length) {
+    root.hidden = true;
+    root.innerHTML = '';
+    return;
+  }
+  root.innerHTML = failed.map(item => {
+    const reason = CLOSURE_FAILURE_REASONS[item.failureCode] || 'erro desconhecido';
+    const extra = item.failureCode === 'insufficient_balance'
+      ? ` Disponível ${money(item.availableBalance)}, necessário ${money(item.requiredBalance)}.`
+      : '';
+    const now = new Date();
+    const retrying = item.currentMonth === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+      && now.getDate() <= 7;
+    const next = retrying
+      ? 'Nova tentativa automática amanhã à 01:10 (até dia 7). Se já atualizaste as unidades e o saldo com os valores da Trade Republic, o fecho mantém-nos.'
+      : 'Já não há novas tentativas automáticas: atualiza as unidades e o saldo com os valores da Trade Republic.';
+    return `<p><strong>O fecho de ${escapeHTML(monthLabel(item.month || item.id))} não foi concluído</strong>: ${escapeHTML(reason)}.${escapeHTML(extra)}
+      Até lá, a compra DCA de ${escapeHTML(monthLabel(item.currentMonth))} só aparece nas unidades e no saldo se a tiveres registado à mão.
+      <small>Última tentativa: ${escapeHTML(formatDateTime(item.updatedAt))}. ${escapeHTML(next)}</small></p>`;
+  }).join('');
+  root.hidden = false;
+}
+
 function updateReconciliation() {
   const root = document.getElementById('reconciliation-status');
   const button = document.getElementById('btn-reconcile-shares');
@@ -569,6 +612,22 @@ function updateReconciliation() {
   const latest = [...state.closures].reverse().find(item => item.status === 'complete' && item.sharesAfterPurchase);
   if (!latest) {
     root.innerHTML = '<p class="muted">A reconciliação fica disponível depois do primeiro fecho automático com unidades registadas.</p>';
+    button.hidden = true;
+    return;
+  }
+  // Unidades copiadas à mão da Trade Republic depois do último fecho são a referência:
+  // não sugerir substituí-las por um cálculo que ainda não conhece essas compras.
+  const sharesUpdatedAt = asDate(state.liveData.shares?.updatedAt);
+  const closedAt = asDate(latest.closedAt);
+  const lastReinforcementAt = state.reinforcements
+    .filter(item => (item.status || 'active') === 'active')
+    .map(item => asDate(item.createdAt))
+    .filter(Boolean)
+    .sort((a, b) => b - a)[0];
+  if (sharesUpdatedAt && closedAt && sharesUpdatedAt > closedAt
+      && (!lastReinforcementAt || sharesUpdatedAt - lastReinforcementAt > 5000)) {
+    state.reconciliation = null;
+    root.innerHTML = `<p class="muted">As unidades foram atualizadas manualmente a ${escapeHTML(formatDateTime(sharesUpdatedAt))} e são usadas como referência. O próximo fecho mensal parte destes valores.</p>`;
     button.hidden = true;
     return;
   }
@@ -1070,6 +1129,7 @@ async function boot(skipParamUI = false) {
     ]);
     renderReinforcementsHistory();
     renderJuroMovements();
+    renderClosureAlert();
 
     const now = new Date();
 

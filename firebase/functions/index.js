@@ -1189,12 +1189,14 @@ exports.cleaningAlertsSchedule = onSchedule(
 
 // Fecha primeiro o mês anterior e só depois aplica a compra DCA do novo mês.
 // 01:10 em Lisboa corresponde sempre ao novo dia também em UTC, incluindo no horário de verão.
+// Corre nos dias 1 a 7: se o fecho do dia 1 falhar (ex.: limite do Alpha Vantage),
+// os dias seguintes repetem-no; depois de concluído, as execuções seguintes não fazem nada.
 exports.dcaMonthlyClose = onSchedule(
   {
-    schedule: "10 1 1 * *",
+    schedule: "10 1 1-7 * *",
     timeZone: "Europe/Lisbon",
     region: "europe-west1",
-    timeoutSeconds: 90,
+    timeoutSeconds: 300,
     maxInstances: 1,
     retryCount: 2,
     secrets: [ALPHA_VANTAGE_API_KEY],

@@ -130,6 +130,12 @@ function selectLastClose(series, cutoff) {
   return { date: dates[0], price };
 }
 
+// O plano gratuito do Alpha Vantage aceita 1 pedido por segundo: os pedidos
+// são feitos em série, com pausa entre eles, e repetidos quando a API limita.
+const REQUEST_GAP_MS = 1500;
+const RATE_LIMIT_BACKOFF_MS = [5000, 15000, 30000];
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function fetchDailyClose(apiKey, symbol, cutoff) {
   const url = new URL("https://www.alphavantage.co/query");
   url.searchParams.set("function", "TIME_SERIES_DAILY");
@@ -139,23 +145,46 @@ async function fetchDailyClose(apiKey, symbol, cutoff) {
   const response = await fetch(url, { headers: { Accept: "application/json" } });
   if (!response.ok) throw new Error(`Alpha Vantage respondeu com ${response.status} para ${symbol}`);
   const payload = await response.json();
-  if (payload.Note || payload.Information || payload["Error Message"]) {
-    throw new Error(payload.Note || payload.Information || payload["Error Message"]);
+  if (payload.Note || payload.Information) {
+    const error = new Error(payload.Note || payload.Information);
+    error.code = "rate_limited";
+    throw error;
   }
+  if (payload["Error Message"]) throw new Error(payload["Error Message"]);
   return selectLastClose(payload["Time Series (Daily)"], cutoff);
 }
 
-async function fetchDailyCloseWithFallback(apiKey, symbols, cutoff, fetcher = fetchDailyClose) {
+async function fetchWithRateLimitRetry(fetcher, apiKey, symbol, cutoff, sleep = defaultSleep) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetcher(apiKey, symbol, cutoff);
+    } catch (error) {
+      if (error?.code !== "rate_limited" || attempt >= RATE_LIMIT_BACKOFF_MS.length) throw error;
+      await sleep(RATE_LIMIT_BACKOFF_MS[attempt]);
+    }
+  }
+}
+
+async function fetchDailyCloseWithFallback(apiKey, symbols, cutoff, fetcher = fetchDailyClose, sleep = defaultSleep) {
   const candidates = Array.isArray(symbols) ? symbols : [symbols];
   let lastError = null;
-  for (const symbol of candidates) {
+  for (const [index, symbol] of candidates.entries()) {
+    if (index > 0) await sleep(REQUEST_GAP_MS);
     try {
-      return { ...(await fetcher(apiKey, symbol, cutoff)), symbol };
+      return { ...(await fetchWithRateLimitRetry(fetcher, apiKey, symbol, cutoff, sleep)), symbol };
     } catch (error) {
       lastError = error;
     }
   }
   throw lastError || new Error("Sem símbolos configurados para obter a cotação");
+}
+
+// Cotações de fecho para VWCE e AGGH, uma de cada vez (nunca em paralelo).
+async function fetchMonthEndQuotes(apiKey, cutoff, { fetcher = fetchDailyClose, sleep = defaultSleep } = {}) {
+  const vwce = await fetchDailyCloseWithFallback(apiKey, ETF_SYMBOLS.vwce, cutoff, fetcher, sleep);
+  await sleep(REQUEST_GAP_MS);
+  const aggh = await fetchDailyCloseWithFallback(apiKey, ETF_SYMBOLS.aggh, cutoff, fetcher, sleep);
+  return { vwce, aggh };
 }
 
 async function loadMovements(firestore, start, end) {
@@ -166,11 +195,56 @@ async function loadMovements(firestore, start, end) {
     .get();
   return snapshot.docs.map((doc) => {
     const data = doc.data();
-    return { ...data, effectiveAt: data.effectiveAt?.toDate?.() || new Date(data.effectiveAt) };
+    return { ...data, ref: doc.ref, effectiveAt: data.effectiveAt?.toDate?.() || new Date(data.effectiveAt) };
   }).filter((item) => item.includedInOpeningBalance !== true);
 }
 
-async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = new Date() }) {
+function toDate(value) {
+  if (!value) return null;
+  const date = value.toDate?.() || (value instanceof Date ? value : new Date(value));
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+// Depois do fim do mês, o utilizador pode ter copiado à mão as unidades e o saldo reais
+// da Trade Republic (que já incluem a compra do mês novo). Nesse caso esses valores mandam:
+// o fecho regista o mês, mas não volta a aplicar a compra nem reescreve o saldo.
+function detectManualSync({ shares, laterMovements, latestReinforcementAt, monthEnd }) {
+  if (laterMovements.some((item) => item.type === "manual_correction" || item.type === "set_balance")) return true;
+  const manualAt = toDate(shares.manualUpdatedAt);
+  if (manualAt && manualAt > monthEnd) return true;
+  const sharesAt = [shares.updatedAt, shares.vwceUpdatedAt, shares.agghUpdatedAt]
+    .map(toDate).filter(Boolean).sort((a, b) => b - a)[0];
+  if (!sharesAt || sharesAt <= monthEnd) return false;
+  // Um reforço também atualiza as unidades; só conta como manual se for posterior.
+  return !latestReinforcementAt || sharesAt.getTime() - latestReinforcementAt.getTime() > 5000;
+}
+
+function applyMovements(openingBalance, movements) {
+  let balance = Number(openingBalance) || 0;
+  [...movements]
+    .sort((a, b) => a.effectiveAt - b.effectiveAt)
+    .forEach((movement) => {
+      if (movement.type === "set_balance") balance = Number(movement.balance) || 0;
+      else balance += Number(movement.amount) || 0;
+    });
+  return round(balance);
+}
+
+async function loadLaterReinforcementShares(firestore, fromMonth) {
+  const snapshot = await firestore.collection("dca_reinforcements").where("month", ">=", fromMonth).get();
+  return snapshot.docs.reduce((total, doc) => {
+    const item = doc.data();
+    if ((item.status || "active") !== "active") return total;
+    const createdAt = toDate(item.createdAt);
+    return {
+      vwce: total.vwce + (Number(item.vwceQuantity) || 0),
+      aggh: total.aggh + (Number(item.agghQuantity) || 0),
+      latestAt: createdAt && (!total.latestAt || createdAt > total.latestAt) ? createdAt : total.latestAt,
+    };
+  }, { vwce: 0, aggh: 0, latestAt: null });
+}
+
+async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = new Date(), quoteOptions = {} }) {
   const range = previousMonthRange(runDate);
   const closureRef = firestore.collection("dca_monthly_closures").doc(range.id);
   const existing = await closureRef.get();
@@ -226,10 +300,7 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
   let vwceQuote;
   let agghQuote;
   try {
-    [vwceQuote, agghQuote] = await Promise.all([
-      fetchDailyCloseWithFallback(apiKey, ETF_SYMBOLS.vwce, range.end),
-      fetchDailyCloseWithFallback(apiKey, ETF_SYMBOLS.aggh, range.end),
-    ]);
+    ({ vwce: vwceQuote, aggh: agghQuote } = await fetchMonthEndQuotes(apiKey, range.end, quoteOptions));
   } catch (quoteError) {
     await closureRef.set({
       status: "failed",
@@ -242,10 +313,28 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
     throw quoteError;
   }
   const balanceAfterPurchase = round(balanceAfterInterest - monthlyContributions.vwce - monthlyContributions.aggh);
-  const vwceSharesAtClose = Number(shares.vwce) || 0;
-  const agghSharesAtClose = Number(shares.aggh) || 0;
-  const newVwceShares = round(vwceSharesAtClose + monthlyContributions.vwce / vwceQuote.price, 8);
-  const newAgghShares = round(agghSharesAtClose + monthlyContributions.aggh / agghQuote.price, 8);
+  // Quando o fecho corre atrasado (dias 2-7), já pode haver movimentos e reforços
+  // do mês novo: o saldo atual tem de os manter e o retrato do mês fechado não os inclui.
+  const laterMovements = await loadMovements(firestore, new Date(range.end.getTime() + 1), runDate);
+  const laterReinforcementShares = await loadLaterReinforcementShares(firestore, range.currentId);
+  const manualSync = detectManualSync({
+    shares, laterMovements, latestReinforcementAt: laterReinforcementShares.latestAt, monthEnd: range.end,
+  });
+  const vwceSharesNow = Number(shares.vwce) || 0;
+  const agghSharesNow = Number(shares.aggh) || 0;
+  const purchasedUnits = {
+    vwce: monthlyContributions.vwce / vwceQuote.price,
+    aggh: monthlyContributions.aggh / agghQuote.price,
+  };
+  // Com sincronização manual, as unidades atuais já incluem a compra: o retrato do mês
+  // fechado é estimado retirando-a (e aos reforços do mês novo).
+  const vwceSharesAtClose = Math.max(0, round(vwceSharesNow - laterReinforcementShares.vwce - (manualSync ? purchasedUnits.vwce : 0), 8));
+  const agghSharesAtClose = Math.max(0, round(agghSharesNow - laterReinforcementShares.aggh - (manualSync ? purchasedUnits.aggh : 0), 8));
+  const newVwceShares = round(vwceSharesNow + purchasedUnits.vwce, 8);
+  const newAgghShares = round(agghSharesNow + purchasedUnits.aggh, 8);
+  const currentBalance = manualSync
+    ? round(Number(interestState.saldo) || 0)
+    : applyMovements(balanceAfterPurchase, laterMovements);
   const closedAt = admin.firestore.FieldValue.serverTimestamp();
   const interestMovementRef = firestore.collection("dca_juro_movements").doc(`interest_${range.id}`);
   const dcaMovementRef = firestore.collection("dca_juro_movements").doc(`dca_${range.currentId}`);
@@ -259,8 +348,8 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
     const latestSharesData = latestSharesSnap.data() || {};
     const latestInterestData = latestInterestSnap.data() || {};
     const latestAutomation = normalizeAutomation(latestAutomationSnap.exists ? latestAutomationSnap.data() : DEFAULT_AUTOMATION);
-    if (Number(latestSharesData.vwce || 0) !== vwceSharesAtClose
-        || Number(latestSharesData.aggh || 0) !== agghSharesAtClose
+    if (Number(latestSharesData.vwce || 0) !== vwceSharesNow
+        || Number(latestSharesData.aggh || 0) !== agghSharesNow
         || Number(latestInterestData.saldo || 0) !== Number(interestState.saldo || 0)
         || latestAutomation.enabled !== automation.enabled
         || latestAutomation.vwceAmount !== automation.vwceAmount
@@ -278,7 +367,8 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
       cash_interest: interest.interest,
       vwce_shares: vwceSharesAtClose,
       aggh_shares: agghSharesAtClose,
-      snapshot_source: "automatic",
+      snapshot_source: manualSync ? "automatic_manual_sync" : "automatic",
+      snapshot_estimated: manualSync,
       snapshot_status: "closed",
       snapshot_price_date: { vwce: vwceQuote.date, aggh: agghQuote.date },
       snapshot_prices: { vwce: vwceQuote.price, aggh: agghQuote.price },
@@ -287,32 +377,39 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
       manual_aggh_value: existingMonth.manual_aggh_value ?? null,
     }, { merge: true });
 
-    transaction.set(firestore.collection("dca_settings").doc("shares"), {
-      vwce: newVwceShares,
-      aggh: newAgghShares,
-      updatedAt: closedAt,
-      vwceUpdatedAt: closedAt,
-      agghUpdatedAt: closedAt,
-      automaticPurchaseMonth: range.currentId,
-      automaticPurchasePrices: { vwce: vwceQuote.price, aggh: agghQuote.price },
-    }, { merge: true });
+    if (!manualSync) {
+      transaction.set(firestore.collection("dca_settings").doc("shares"), {
+        vwce: newVwceShares,
+        aggh: newAgghShares,
+        updatedAt: closedAt,
+        vwceUpdatedAt: closedAt,
+        agghUpdatedAt: closedAt,
+        automaticPurchaseMonth: range.currentId,
+        automaticPurchasePrices: { vwce: vwceQuote.price, aggh: agghQuote.price },
+      }, { merge: true });
+    }
 
     transaction.set(firestore.collection("dca_juro").doc("current"), {
-      saldo: balanceAfterPurchase,
+      saldo: currentBalance,
       taxa: automation.annualInterestRate,
       lastMonthlyInterest: interest.interest,
       lastClosedMonth: range.id,
-      periodOpeningBalance: balanceAfterPurchase,
-      periodStart: admin.firestore.Timestamp.fromDate(range.currentStart),
+      // Com sincronização manual, o saldo atual é o ponto de partida do mês novo.
+      periodOpeningBalance: manualSync ? currentBalance : balanceAfterPurchase,
+      periodStart: admin.firestore.Timestamp.fromDate(manualSync ? runDate : range.currentStart),
       updatedAt: closedAt,
     }, { merge: true });
+    if (manualSync) {
+      // Já refletidos no saldo atual: não voltar a somá-los no juro do mês novo.
+      laterMovements.forEach((item) => transaction.update(item.ref, { includedInOpeningBalance: true }));
+    }
 
     transaction.set(interestMovementRef, {
       type: "interest",
       amount: interest.interest,
-      balanceAfter: balanceAfterInterest,
+      balanceAfter: manualSync ? null : balanceAfterInterest,
       effectiveAt: admin.firestore.Timestamp.fromDate(range.currentStart),
-      description: `Juro de ${range.id}`,
+      description: `Juro de ${range.id}${manualSync ? " (saldo sincronizado manualmente)" : ""}`,
       includedInOpeningBalance: true,
       createdAt: closedAt,
     }, { merge: true });
@@ -320,9 +417,9 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
       transaction.set(dcaMovementRef, {
         type: "dca",
         amount: -requiredBalance,
-        balanceAfter: balanceAfterPurchase,
+        balanceAfter: manualSync ? null : balanceAfterPurchase,
         effectiveAt: admin.firestore.Timestamp.fromDate(range.currentStart),
-        description: `DCA de ${range.currentId}`,
+        description: `DCA de ${range.currentId}${manualSync ? " (unidades e saldo sincronizados manualmente)" : ""}`,
         includedInOpeningBalance: true,
         createdAt: closedAt,
       }, { merge: true });
@@ -330,6 +427,12 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
 
     transaction.set(closureRef, {
       status: "complete",
+      // Uma tentativa anterior falhada deixa estes campos; limpá-los ao concluir.
+      failureCode: admin.firestore.FieldValue.delete(),
+      failureMessage: admin.firestore.FieldValue.delete(),
+      availableBalance: admin.firestore.FieldValue.delete(),
+      requiredBalance: admin.firestore.FieldValue.delete(),
+      attemptedPurchase: admin.firestore.FieldValue.delete(),
       month: range.id,
       currentMonth: range.currentId,
       closedAt,
@@ -337,11 +440,16 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
       interest: interest.interest,
       closingBalanceBeforeInterest: interest.closingBalanceBeforeInterest,
       balanceAfterInterest,
-      balanceAfterPurchase,
+      balanceAfterPurchase: manualSync ? currentBalance : balanceAfterPurchase,
+      purchaseSource: manualSync ? "manual_sync" : "automatic",
       sharesAtClose: { vwce: vwceSharesAtClose, aggh: agghSharesAtClose },
       prices: { vwce: vwceQuote, aggh: agghQuote },
       purchase: monthlyContributions,
-      sharesAfterPurchase: { vwce: newVwceShares, aggh: newAgghShares },
+      // Base da reconciliação na página: exclui reforços do mês novo, que ela soma à parte.
+      sharesAfterPurchase: {
+        vwce: round(vwceSharesAtClose + monthlyContributions.vwce / vwceQuote.price, 8),
+        aggh: round(agghSharesAtClose + monthlyContributions.aggh / agghQuote.price, 8),
+      },
       automation: {
         enabled: automation.enabled,
         effectiveFrom: automation.effectiveFrom,
@@ -350,14 +458,17 @@ async function closePreviousMonthAndOpenCurrent({ firestore, apiKey, runDate = n
     }, { merge: true });
   });
 
-  return { skipped: false, month: range.id, interest: interest.interest, balanceAfterPurchase };
+  return { skipped: false, month: range.id, interest: interest.interest, balanceAfterPurchase, manualSync };
 }
 
 module.exports = {
   ANNUAL_INTEREST_RATE,
+  applyMovements,
+  detectManualSync,
   calculateDailyInterest,
   closePreviousMonthAndOpenCurrent,
   fetchDailyCloseWithFallback,
+  fetchMonthEndQuotes,
   getMonthlyContributions,
   normalizeAutomation,
   validateSufficientBalance,

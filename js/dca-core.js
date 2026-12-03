@@ -412,7 +412,9 @@ export async function saveShareQuantities(shares, options = {}) {
     const payload = {
       vwce: Number(shares.vwce) || 0,
       aggh: Number(shares.aggh) || 0,
-      updatedAt: now
+      updatedAt: now,
+      // O fecho mensal automático respeita unidades copiadas à mão da Trade Republic.
+      manualUpdatedAt: now
     };
     if (options.updatedKey === 'vwce') {
       payload.vwceUpdatedAt = now;

@@ -30,7 +30,18 @@ const AV_API_KEYS = [
 ];
 
 const quoteCacheKey = 'dca_etf_quotes_cache_v1';
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+// O plano gratuito permite 25 pedidos/dia por chave: 30 min de cache chega para cotações de ETFs.
+const CACHE_TTL_MS = 30 * 60 * 1000;
+// E no máximo 1 pedido por segundo: espaçar todos os pedidos, mesmo entre chaves diferentes.
+const MIN_REQUEST_GAP_MS = 1200;
+let lastRequestAt = 0;
+
+async function throttledFetch(url) {
+  const wait = lastRequestAt + MIN_REQUEST_GAP_MS - Date.now();
+  if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+  lastRequestAt = Date.now();
+  return fetch(url, { cache: 'no-store' });
+}
 
 const quoteState = new Map();
 const investedTotals = new Map();
@@ -60,7 +71,7 @@ async function persistQuantities(updatedKey) {
     await saveShareQuantities(shares, { updatedKey });
 
     // Dispatch event to notify dca-main.js
-    window.dispatchEvent(new CustomEvent('dca:shares-updated', { detail: shares }));
+    window.dispatchEvent(new CustomEvent('dca:shares-updated', { detail: { ...shares, updatedAt: new Date() } }));
   } catch (err) {
     console.error('Error saving share quantities:', err);
     throw err;
@@ -261,7 +272,7 @@ async function fetchQuoteFromAlphaVantage(symbol, cfg) {
 
   for (const apiKey of AV_API_KEYS) {
     const url = `${AV_API_URL}?function=GLOBAL_QUOTE&symbol=${encodeURIComponent(symbol)}&apikey=${apiKey}`;
-    const response = await fetch(url, { cache: 'no-store' });
+    const response = await throttledFetch(url);
     if (!response.ok) {
       lastError = new Error(`Alpha Vantage respondeu com ${response.status}`);
       continue;
