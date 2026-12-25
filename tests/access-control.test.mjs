@@ -57,7 +57,8 @@ test('a Filipa gere finanças e consulta os dois espaços das filhas', () => {
   assert.equal(getModuleAccess(FILIPA_UID, 'francisca-calendario', 'francisca', 0), 'write');
 });
 
-test('liberta investimentos apenas para leitura em 21/12/2027', () => {
+test('liberta investimentos apenas para leitura em 21/12/2028', () => {
+  assert.equal(new Date(INVESTMENTS_RELEASE_AT_MS).toISOString(), '2028-12-21T00:00:00.000Z');
   assert.equal(investmentsReleased(INVESTMENTS_RELEASE_AT_MS - 1), false);
   assert.equal(investmentsReleased(INVESTMENTS_RELEASE_AT_MS), true);
   assert.equal(getModuleAccess(FILIPA_UID, 'crypto', 'investimentos', INVESTMENTS_RELEASE_AT_MS), 'read');

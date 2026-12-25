@@ -1,8 +1,12 @@
 const FILIPA_UID = "SsNolBpIOxQK1upboCXIUwWlsuV2";
-const INVESTMENTS_RELEASE_AT_MS = Date.UTC(2027, 11, 21, 0, 0, 0);
+const FAMILY_CHILD_UIDS = new Set([
+  "Fg8GKPt6fNb1vXIZf3Eg0xsHQID3",
+  "9d2FHATsREVrX2t5gJDBviNWibv1"
+]);
+const INVESTMENTS_RELEASE_AT_MS = Date.UTC(2028, 11, 21, 0, 0, 0);
 
 function getInvestmentAccess(uid, now = Date.now()) {
-  if (!uid) return "none";
+  if (!uid || FAMILY_CHILD_UIDS.has(uid)) return "none";
   if (uid !== FILIPA_UID) return "write";
   return Number(now) >= INVESTMENTS_RELEASE_AT_MS ? "read" : "none";
 }

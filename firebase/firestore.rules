@@ -89,7 +89,7 @@ service cloud.firestore {
     }
 
     function investmentsReleased() {
-      return request.time >= timestamp.date(2027, 12, 21);
+      return request.time >= timestamp.date(2028, 12, 21);
     }
 
     function canReadInvestments() {
@@ -290,7 +290,7 @@ service cloud.firestore {
       }
     }
 
-    // Investimentos: a Filipa só pode ler a partir de 21/12/2027.
+    // Investimentos: a Filipa só pode ler a partir de 21/12/2028.
     match /dca/{document=**} {
       allow read: if canReadInvestments();
       allow write: if canWriteInvestments();

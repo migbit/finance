@@ -2,8 +2,8 @@ export const FILIPA_UID = 'SsNolBpIOxQK1upboCXIUwWlsuV2';
 export const FRANCISCA_UID = 'Fg8GKPt6fNb1vXIZf3Eg0xsHQID3';
 export const LEONOR_UID = '9d2FHATsREVrX2t5gJDBviNWibv1';
 
-// 21/12/2027 00:00 in Lisbon. Portugal is on UTC in December.
-export const INVESTMENTS_RELEASE_AT_MS = Date.UTC(2027, 11, 21, 0, 0, 0);
+// 21/12/2028 00:00 in Lisbon. Portugal is on UTC in December.
+export const INVESTMENTS_RELEASE_AT_MS = Date.UTC(2028, 11, 21, 0, 0, 0);
 
 const FILIPA_BASE_MODULES = new Set([
   'diversos',
